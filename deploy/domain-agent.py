@@ -32,6 +32,11 @@ def load_state():
     domains=state.get('domains',[])
     if not isinstance(domains,list) or len(domains)>32:raise ValueError('invalid domain list')
     if not all(valid(d) for d in domains) or len({d['name'] for d in domains})!=len(domains):raise ValueError('invalid domain request')
+    primary=state.get('primary_domain')
+    if primary is not None:
+        if not isinstance(primary,dict) or type(primary.get('auto_renew')) is not bool:raise ValueError('invalid primary renewal settings')
+        email=primary.get('email','');request=primary.get('request','')
+        if not isinstance(email,str) or len(email)>254 or (email and not EMAIL.fullmatch(email)) or not isinstance(request,str) or (request and not REQUEST.fullmatch(request)) or ((primary['auto_renew'] or request) and not email):raise ValueError('invalid primary renewal request')
     return state,domains
 def directory(p,mode,group=None):
     p.mkdir(mode=mode,parents=True,exist_ok=True)
@@ -74,7 +79,40 @@ def install_pair(domain,cert,key):
     for p in generations[3:]:
         if p!=generation:shutil.rmtree(p)
     return True
-def process(d,in_use):
+def update_primary(cert,key,host):
+    # This worker may only replace the two canonical root-owned Aegis files.
+    # No arbitrary paths, shared Certbot lineages, or external panel PEMs.
+    cfg=json.loads((ROOT/'node.json').read_text())
+    target_cert=ROOT/'fullchain.pem';target_key=ROOT/'privkey.pem'
+    if cfg.get('certificate')!=str(target_cert) or cfg.get('private_key')!=str(target_key) or cfg.get('public_host','').lower()!=host:raise ValueError('primary certificate uses nonstandard paths')
+    for p in (target_cert,target_key):
+        st=p.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode&0o022:raise ValueError('unsafe primary PEM path')
+    if not valid_pair(cert,key,host):raise ValueError('invalid primary certificate pair')
+    if target_cert.read_bytes()==cert.read_bytes() and target_key.read_bytes()==key.read_bytes():return
+    ctl='/usr/bin/systemctl';binary='/usr/local/bin/aegis-node'
+    was_active=run([ctl,'is-active','--quiet','aegis-node.service'],15)==0
+    with tempfile.TemporaryDirectory(prefix='.primary-renew-',dir=ROOT) as td:
+        tmp=pathlib.Path(td)
+        for src,name in ((target_cert,'old-cert'),(target_key,'old-key'),(cert,'new-cert'),(key,'new-key')):
+            dst=tmp/name;shutil.copyfile(src,dst);shutil.chown(dst,user='root',group=GROUP);dst.chmod(0o640)
+        if was_active and run([ctl,'stop','aegis-node.service'],100)!=0:raise ValueError('cannot stop node for TLS update')
+        try:
+            os.replace(tmp/'new-cert',target_cert);os.replace(tmp/'new-key',target_key)
+            if run(['/usr/sbin/runuser','-u',GROUP,'--',binary,'check','-config',str(ROOT/'node.json')],30)!=0:raise ValueError('new certificate validation failed')
+            if was_active:
+                if run([ctl,'start','aegis-node.service'],100)!=0:raise ValueError('node restart failed')
+                for _ in range(20):
+                    if run([ctl,'is-active','--quiet','aegis-node.service'],10)==0 and run([binary,'health','-config',str(ROOT/'node.json')],10)==0:
+                        if not cfg.get('xray_binary') or not cfg.get('xray_api') or run(['/usr/sbin/runuser','-u',GROUP,'--',cfg['xray_binary'],'api','statsquery','--server='+cfg['xray_api'],'-pattern','user>>>'],10)==0:break
+                    time.sleep(1)
+                else:raise ValueError('node health check failed after renewal')
+        except Exception:
+            if was_active:run([ctl,'stop','aegis-node.service'],100)
+            os.replace(tmp/'old-cert',target_cert);os.replace(tmp/'old-key',target_key)
+            if was_active and run([ctl,'start','aegis-node.service'],100)!=0:raise ValueError('primary certificate rollback restart failed')
+            raise
+def process(d,in_use,primary=False):
     name=d['name'];path=MANAGED/name;directory(path,0o750,GROUP)
     statuspath=path/'status.json';now=int(time.time())
     status={}
@@ -82,6 +120,13 @@ def process(d,in_use):
         try:status=json.loads(statuspath.read_text())
         except (ValueError,OSError):pass
     request=d['request'];new=status.get('request')!=request
+    # Switching an existing primary to the panel must not issue a duplicate
+    # certificate merely because its current, valid certificate came from
+    # the standard Certbot lineage. Issue only when due or explicitly asked.
+    if primary:
+        manual=bool(request) and new
+        if not manual and not d['auto_renew']:return False
+        if not manual and valid_pair(ROOT/'fullchain.pem',ROOT/'privkey.pem',name) and run(['/usr/bin/openssl','x509','-in',str(ROOT/'fullchain.pem'),'-checkend','2592000','-noout'],10)==0:return False
     live=ACME/'live'/name;cert=live/'fullchain.pem';key=live/'privkey.pem'
     # New request can be retried after an hour; auto-renew check twice daily.
     # Hard minimum interval also applies to repeated user clicks.
@@ -90,9 +135,15 @@ def process(d,in_use):
     if not new and not d['auto_renew']:return False
     if not new and now-last<43200:return False
     if not new and valid_pair(cert,key,name) and run(['/usr/bin/openssl','x509','-in',str(cert),'-checkend','2592000','-noout'],10)==0:
-        changed=install_pair(path,cert,key)
-        atomic_json(statuspath,dict(request=request,status='ready',attempt=now))
-        return changed and in_use
+        try:
+            changed=install_pair(path,cert,key)
+            if primary:update_primary(cert,key,name)
+            atomic_json(statuspath,dict(request=request,status='ready',attempt=now))
+            return changed and in_use
+        except (OSError,ValueError,subprocess.SubprocessError) as e:
+            print('Certificate apply failed:',name,str(e),flush=True)
+            atomic_json(statuspath,dict(request=request,status='failed',attempt=now))
+            return False
     atomic_json(statuspath,dict(request=request,status='working',attempt=now))
     print('Processing managed certificate:',name,flush=True)
     try:
@@ -100,6 +151,7 @@ def process(d,in_use):
         rc=run(command)
         if rc!=0 or not valid_pair(cert,key,name):raise ValueError('issuance failed; check DNS, TCP 80, ACME limits and /var/log/aegis-acme')
         changed=install_pair(path,cert,key)
+        if primary:update_primary(cert,key,name)
         atomic_json(statuspath,dict(request=request,status='ready',attempt=now))
         return changed and in_use
     except (OSError,ValueError,subprocess.SubprocessError) as e:
@@ -112,7 +164,7 @@ def main():
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:return
         state,domains=load_state()
-        if not domains:return
+        if not domains and state.get('primary_domain') is None:return
         for p in (ACME,WORK,LOG):directory(p,0o700)
         directory(MANAGED,0o750,GROUP)
         primary=json.loads((ROOT/'node.json').read_text())['public_host'].lower()
@@ -122,6 +174,11 @@ def main():
             if d['name']==primary:continue
             try:changed=process(d,d['name'] in used) or changed
             except (OSError,ValueError,subprocess.SubprocessError) as e:print('Domain worker error:',d['name'],str(e),flush=True)
+        primary_settings=state.get('primary_domain')
+        if primary_settings is not None and valid_name(primary):
+            try:process(dict(name=primary,email=primary_settings.get('email',''),auto_renew=primary_settings['auto_renew'],request=primary_settings.get('request','')),False,True)
+            except (OSError,ValueError,subprocess.SubprocessError) as e:
+                print('Primary certificate worker error:',str(e),flush=True)
         if changed:
             if run(['/usr/bin/systemctl','try-restart','aegis-node.service'],100)!=0:raise SystemExit('certificates updated; restart failed, review node service')
 if __name__=='__main__':main()

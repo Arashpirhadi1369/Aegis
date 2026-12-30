@@ -18,6 +18,25 @@ else
 fi
 exec 8>/run/lock/aegis-installer.lock
 flock -w 30 8
+# Once the panel explicitly takes ownership, external Certbot renewal may
+# continue for shared applications but never overwrites Aegis's primary PEMs.
+if python3 -I - <<'PYPRIMARY'
+import os,json,stat
+try:
+ fd=os.open('/var/lib/aegis-node/state.json',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+ with os.fdopen(fd,'rb') as f:
+  st=os.fstat(f.fileno())
+  if not stat.S_ISREG(st.st_mode) or st.st_size>32*1024*1024:raise ValueError()
+  raw=f.read(32*1024*1024+1)
+  if len(raw)>32*1024*1024:raise ValueError()
+  state=json.loads(raw)
+ raise SystemExit(0 if isinstance(state.get('primary_domain'),dict) else 1)
+except (OSError,ValueError,AttributeError):raise SystemExit(1)
+PYPRIMARY
+then
+ if [[ "$adopt" == 1 ]]; then echo "Primary certificate is managed from Domains in Aegis; use that page." >&2; exit 1; fi
+ exit 0
+fi
 if [[ "$adopt" == 0 ]]; then
  [[ -r "$D/acme-lineage" && "$requested" == "$(cat "$D/acme-lineage")" ]] || exit 0
 fi
