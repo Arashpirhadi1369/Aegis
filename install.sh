@@ -291,18 +291,40 @@ install_cli() {
   touch /etc/aegis-node/managed-cli; chmod 0600 /etc/aegis-node/managed-cli
  fi
 }
-if [[ "$MODE" == install ]]; then
- # Pin the tested Xray release and independently pinned GitHub asset hashes.
- xver=v26.12.22
+# Geo files are extracted only from the same independently hash-pinned Xray archive.
+xver=v26.12.22
+fetch_xray() {
+ if [[ -s "$WORK/xray.zip" ]]; then return 0; fi
  if [[ "$arch" == amd64 ]]; then xa=Xray-linux-64.zip; sum=70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e
  else xa=Xray-linux-arm64-v8a.zip; sum=8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6; fi
  download "https://github.com/XTLS/Xray-core/releases/download/$xver/$xa" "$WORK/xray.zip"
  printf '%s  %s\n' "$sum" "$WORK/xray.zip" | sha256sum -c -
- # Only the binary is required; no global Xray service or unrelated geo files are installed.
+}
+geo_valid() {
+ [[ -d "$DEPLOY/geo" && ! -L "$DEPLOY/geo" && -f "$DEPLOY/geo/geo.version" && "$(cat "$DEPLOY/geo/geo.version")" == "$xver" ]] &&
+ [[ -s "$DEPLOY/geo/geoip.dat" && -s "$DEPLOY/geo/geosite.dat" ]] &&
+ (cd "$DEPLOY/geo" && sha256sum -c SHA256SUMS >/dev/null 2>&1)
+}
+prepare_geo() {
+ fetch_xray
+ mkdir -p "$WORK/geo"
+ for f in geoip.dat geosite.dat; do unzip -p "$WORK/xray.zip" "$f" > "$WORK/geo/$f"; [[ -s "$WORK/geo/$f" ]] || die "Missing $f in verified Xray archive."; done
+ printf '%s\n' "$xver" > "$WORK/geo/geo.version"
+ (cd "$WORK/geo" && sha256sum geoip.dat geosite.dat > SHA256SUMS)
+}
+install_geo() {
+ [[ ! -L "$DEPLOY/geo" ]] || return 1
+ install -d -o root -g aegis-node -m 0750 "$DEPLOY/geo" || return 1
+ for f in geoip.dat geosite.dat geo.version SHA256SUMS; do
+  install -o root -g aegis-node -m 0640 "$WORK/geo/$f" "$DEPLOY/geo/.$f.new" && mv -fT "$DEPLOY/geo/.$f.new" "$DEPLOY/geo/$f" || return 1
+ done
+}
+if [[ "$MODE" == install ]]; then
+ prepare_geo
  unzip -p "$WORK/xray.zip" xray > "$WORK/xray"
  chmod 0700 "$WORK/xray"
  "$WORK/xray" version | head -1
- AEGIS_MANAGED_XRAY="$WORK/xray" bash "$ROOT/deploy/install-node.sh" </dev/tty
+ AEGIS_GEO_DIR="$WORK/geo" AEGIS_MANAGED_XRAY="$WORK/xray" bash "$ROOT/deploy/install-node.sh" </dev/tty
 else
  old="$("$BIN" version | awk '{print $NF}')"
  python3 -I - "$old" "${AEGIS_VERSION#v}" <<'PY'
@@ -310,7 +332,7 @@ import re,sys
 if not all(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',s) for s in sys.argv[1:]): raise SystemExit('unsupported version')
 if tuple(map(int,sys.argv[2].split('.'))) < tuple(map(int,sys.argv[1].split('.'))): raise SystemExit("Refusing to downgrade the installed version")
 PY
- if cmp -s "$src" "$BIN" && cmp -s "$ROOT/deploy/aegis-node.service" "$UNIT" && cmp -s "$ROOT/deploy/panel-access.sh" "$DEPLOY/panel-access.sh" && cmp -s "$ROOT/deploy/renew-certificate.sh" "$DEPLOY/renew-certificate.sh" && { [[ ! -f "$DEPLOY/acme-lineage" ]] || cmp -s "$ROOT/deploy/renew-certificate.sh" "$HOOK"; }; then
+ if geo_valid && cmp -s "$src" "$BIN" && cmp -s "$ROOT/deploy/aegis-node.service" "$UNIT" && cmp -s "$ROOT/deploy/panel-access.sh" "$DEPLOY/panel-access.sh" && cmp -s "$ROOT/deploy/renew-certificate.sh" "$DEPLOY/renew-certificate.sh" && { [[ ! -f "$DEPLOY/acme-lineage" ]] || cmp -s "$ROOT/deploy/renew-certificate.sh" "$HOOK"; }; then
   bash "$ROOT/deploy/install-domains.sh" || die "Could not enable domain worker."
   install_cli
   echo "Already up to date ($AEGIS_VERSION); management command refreshed. No restart."
@@ -322,6 +344,7 @@ PY
  echo "Upgrade $old → ${AEGIS_VERSION#v}. Back up and upgrade Central first if connected."
  read -r -p 'Continue? Xray connections will restart. [y/N] ' consent </dev/tty
  [[ "$consent" =~ ^[yY]$ ]] || exit 0
+ if ! geo_valid; then prepare_geo; fi
  systemctl stop "$unit"
  if ! backup; then systemctl start "$unit"; die 'Backup failed; no replacement performed.'; fi
  rollback(){
@@ -331,6 +354,7 @@ PY
    systemctl daemon-reload && systemctl start "$unit" || die "Old service could not restart. Backup: $BACKUP"
    die "Upgrade rolled back. Review journalctl -u $unit."
  }
+ if [[ -d "$WORK/geo" ]] && ! install_geo; then rollback; fi
  if ! install -m 0755 "$src" "$BIN" || ! install -m 0644 "$ROOT/deploy/aegis-node.service" "$UNIT" ||
     ! runuser -u aegis-node -- "$BIN" check -config "$CONF" || ! systemctl daemon-reload || ! systemctl start "$unit"; then rollback; fi
  ok=0

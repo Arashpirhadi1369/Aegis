@@ -82,6 +82,13 @@ fi
 useradd --system --no-create-home --shell /usr/sbin/nologin aegis-node
 install -d -o root -g aegis-node -m 0750 "$DEST"
 install -d -o aegis-node -g aegis-node -m 0700 "$DATA"
+if [[ -n "${AEGIS_GEO_DIR:-}" ]]; then
+ (cd "$AEGIS_GEO_DIR" && sha256sum -c SHA256SUMS)
+ install -d -o root -g aegis-node -m 0750 "$DEST/geo"
+ for f in geoip.dat geosite.dat geo.version SHA256SUMS; do install -o root -g aegis-node -m 0640 "$AEGIS_GEO_DIR/$f" "$DEST/geo/$f"; done
+else
+ echo "Geo data not supplied; use the standard Aegis installer to provision country routing."
+fi
 install -m 0755 "$SRC" "$BIN"
 install -o root -g aegis-node -m 0640 "$cert" "$DEST/fullchain.pem"
 install -o root -g aegis-node -m 0640 "$key" "$DEST/privkey.pem"
