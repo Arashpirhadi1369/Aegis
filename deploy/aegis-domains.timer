@@ -1,0 +1,11 @@
+[Unit]
+Description=Process Aegis domain certificates
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=2min
+Unit=aegis-domains.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=Aegis managed TLS certificate worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 -I /etc/aegis-node/domain-agent.py
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+TimeoutStartSec=45min
